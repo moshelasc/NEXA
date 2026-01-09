@@ -2148,4 +2148,1459 @@ REACT_APP_ENVIRONMENT=development
 
 ---
 
+---
+
+## 8. PUNTOS CRÍTICOS DEL MVP (Must-Have)
+
+### 8.1 Webhooks Meta - Mapeo Payload → Tenant
+
+**Problema:** Webhooks Meta llegan sin autenticación JWT. Necesitamos identificar qué tenant corresponde.
+
+**Estrategia:**
+
+```python
+# app/integrations/meta/webhook_mapping.py
+
+class MetaWebhookMapper:
+    """
+    Map incoming Meta webhook to tenant_id.
+    
+    Meta sends webhooks with platform-specific IDs:
+    - Instagram: ig_business_account_id
+    - Facebook: page_id
+    - WhatsApp: phone_number_id / waba_id (WhatsApp Business Account ID)
+    
+    We store these IDs in integration.metadata during OAuth flow.
+    """
+    
+    async def map_webhook_to_tenant(
+        self,
+        payload: dict,
+        provider: str  # 'instagram', 'facebook', 'whatsapp_business'
+    ) -> Optional[UUID]:
+        """
+        Extract platform ID from webhook and lookup tenant.
+        
+        Args:
+            payload: Raw webhook payload from Meta
+            provider: Which Meta product
+        
+        Returns:
+            tenant_id if found, None otherwise
+        """
+        
+        # Extract platform-specific ID from payload
+        platform_id = self._extract_platform_id(payload, provider)
+        
+        if not platform_id:
+            logger.error(f"Could not extract platform_id from webhook: {payload}")
+            return None
+        
+        # Lookup integration by platform ID in metadata
+        result = await self.db.execute(
+            select(Integration)
+            .where(
+                Integration.provider == provider,
+                Integration.is_active == True,
+                Integration.metadata['platform_account_id'].astext == platform_id
+            )
+        )
+        
+        integration = result.scalar_one_or_none()
+        
+        if not integration:
+            logger.warning(
+                f"Webhook for unknown {provider} account: {platform_id}"
+            )
+            return None
+        
+        return integration.tenant_id
+    
+    def _extract_platform_id(self, payload: dict, provider: str) -> Optional[str]:
+        """
+        Extract platform-specific ID from webhook payload.
+        
+        Meta webhook structure:
+        {
+          "object": "instagram|page|whatsapp_business_account",
+          "entry": [{
+            "id": "<platform_account_id>",  # ← THIS IS WHAT WE NEED
+            "changes": [...]
+          }]
+        }
+        """
+        try:
+            entries = payload.get('entry', [])
+            if not entries:
+                return None
+            
+            # The 'id' field in entry is the platform account ID
+            platform_id = entries[0].get('id')
+            
+            return platform_id
+            
+        except Exception as e:
+            logger.error(f"Error extracting platform_id: {e}")
+            return None
+
+
+# ================================================================
+# OAUTH FLOW - Store Platform ID
+# ================================================================
+
+class InstagramConnector(BaseConnector):
+    async def exchange_code_for_tokens(
+        self,
+        code: str,
+        redirect_uri: str,
+        state: str  # Contains tenant_id, user_id
+    ) -> Integration:
+        """
+        Exchange code for tokens AND fetch platform account ID.
+        """
+        
+        # Parse state
+        state_data = self._parse_signed_state(state)
+        tenant_id = state_data['tenant_id']
+        user_id = state_data['user_id']
+        
+        # Exchange code for tokens
+        tokens = await self._exchange_code(code, redirect_uri)
+        
+        # ✅ CRITICAL: Fetch platform account ID
+        ig_business_account_id = await self._get_ig_business_account_id(
+            tokens['access_token']
+        )
+        
+        # Create integration with platform_account_id in metadata
+        integration = Integration(
+            tenant_id=tenant_id,
+            connected_by_user_id=user_id,
+            provider='instagram',
+            provider_account_id=ig_business_account_id,
+            access_token_encrypted=encrypt_token(tokens['access_token']),
+            refresh_token_encrypted=encrypt_token(tokens['refresh_token']),
+            token_expires_at=datetime.utcnow() + timedelta(seconds=tokens['expires_in']),
+            scopes=tokens['scopes'],
+            metadata={
+                'platform_account_id': ig_business_account_id,  # ← For webhook lookup
+                'username': await self._get_username(tokens['access_token']),
+                'connected_page_id': tokens.get('page_id'),  # Instagram requires FB Page
+            }
+        )
+        
+        await self.db.add(integration)
+        await self.db.commit()
+        
+        # ✅ CRITICAL: Subscribe to webhooks immediately
+        await self.setup_webhook(
+            integration_id=integration.id,
+            access_token=tokens['access_token']
+        )
+        
+        return integration
+    
+    async def _get_ig_business_account_id(self, access_token: str) -> str:
+        """
+        Get Instagram Business Account ID from Graph API.
+        
+        This is the ID that Meta will send in webhooks.
+        """
+        url = f"https://graph.facebook.com/v18.0/me/accounts"
+        
+        async with httpx.AsyncClient() as client:
+            response = await client.get(
+                url,
+                params={"access_token": access_token}
+            )
+            response.raise_for_status()
+            data = response.json()
+        
+        # Get first page's Instagram Business Account
+        page_id = data['data'][0]['id']
+        
+        url = f"https://graph.facebook.com/v18.0/{page_id}"
+        async with httpx.AsyncClient() as client:
+            response = await client.get(
+                url,
+                params={
+                    "fields": "instagram_business_account",
+                    "access_token": access_token
+                }
+            )
+            response.raise_for_status()
+            data = response.json()
+        
+        return data['instagram_business_account']['id']
+
+
+# ================================================================
+# WEBHOOK ENDPOINT
+# ================================================================
+
+@router.post("/webhooks/meta")
+async def meta_webhook_handler(request: Request, db: AsyncSession = Depends(get_db)):
+    """
+    Universal Meta webhook endpoint.
+    
+    Handles webhooks from:
+    - Instagram
+    - Facebook Messenger
+    - WhatsApp Business
+    
+    Flow:
+    1. Verify signature (security)
+    2. Handle verification challenge (initial setup)
+    3. Map webhook to tenant_id
+    4. Queue for processing
+    5. Respond within 20 seconds (Meta requirement)
+    """
+    
+    # 1. Verify signature
+    signature = request.headers.get("X-Hub-Signature-256")
+    body_bytes = await request.body()
+    
+    if not verify_meta_signature(body_bytes, signature):
+        logger.warning("Invalid Meta webhook signature")
+        raise HTTPException(status_code=403, detail="Invalid signature")
+    
+    # 2. Handle verification challenge (GET request)
+    if request.method == "GET":
+        mode = request.query_params.get("hub.mode")
+        token = request.query_params.get("hub.verify_token")
+        challenge = request.query_params.get("hub.challenge")
+        
+        if mode == "subscribe" and token == settings.META_WEBHOOK_VERIFY_TOKEN:
+            return PlainTextResponse(challenge)
+        else:
+            raise HTTPException(status_code=403, detail="Verification failed")
+    
+    # 3. Parse payload
+    try:
+        payload = json.loads(body_bytes)
+    except json.JSONDecodeError:
+        raise HTTPException(status_code=400, detail="Invalid JSON")
+    
+    # 4. Determine provider from object type
+    object_type = payload.get('object')
+    provider_map = {
+        'instagram': 'instagram',
+        'page': 'facebook',
+        'whatsapp_business_account': 'whatsapp_business',
+    }
+    provider = provider_map.get(object_type)
+    
+    if not provider:
+        logger.warning(f"Unknown webhook object type: {object_type}")
+        return {"status": "ignored"}
+    
+    # 5. Map to tenant
+    mapper = MetaWebhookMapper(db)
+    tenant_id = await mapper.map_webhook_to_tenant(payload, provider)
+    
+    if not tenant_id:
+        logger.warning(f"Could not map webhook to tenant: {payload}")
+        # Still return 200 to avoid Meta retries
+        return {"status": "unmapped"}
+    
+    # 6. Save webhook event
+    webhook_event = WebhookEvent(
+        tenant_id=tenant_id,
+        source=provider,
+        event_type=f"{object_type}_webhook",
+        payload=payload,
+        signature=signature,
+        processed=False
+    )
+    db.add(webhook_event)
+    await db.commit()
+    
+    # 7. Queue for async processing (respond quickly)
+    await process_meta_webhook.delay(webhook_event.id)
+    
+    return {"status": "received"}
+```
+
+**Índice en metadata para performance:**
+
+```sql
+-- Allow fast lookup of integrations by platform_account_id
+CREATE INDEX idx_integrations_platform_id 
+ON integrations USING gin((metadata -> 'platform_account_id'));
+
+-- Example query
+SELECT * FROM integrations 
+WHERE provider = 'instagram' 
+AND metadata->>'platform_account_id' = '123456789'
+AND is_active = true;
+```
+
+---
+
+### 8.2 OAuth State Firmado (Anti-CSRF)
+
+**Problema:** OAuth callback puede ser víctima de ataques CSRF o session fixation.
+
+**Solución:** State firmado con claims verificables.
+
+```python
+# app/auth/oauth_state.py
+
+import hmac
+import hashlib
+import json
+import base64
+from datetime import datetime, timedelta
+from uuid import UUID
+
+class OAuthStateManager:
+    """
+    Manage OAuth state parameter with cryptographic signing.
+    
+    State includes:
+    - tenant_id: Which tenant is connecting
+    - user_id: Who initiated the connection
+    - provider: Which provider (gmail, instagram, etc.)
+    - nonce: Random value for CSRF protection
+    - timestamp: When state was created (for expiry)
+    
+    State is signed with HMAC to prevent tampering.
+    """
+    
+    def __init__(self, secret_key: str):
+        self.secret_key = secret_key.encode()
+    
+    def generate_state(
+        self,
+        tenant_id: UUID,
+        user_id: UUID,
+        provider: str,
+        nonce: Optional[str] = None
+    ) -> str:
+        """
+        Generate signed OAuth state parameter.
+        
+        Returns:
+            Base64-encoded signed state string
+        """
+        
+        if not nonce:
+            nonce = secrets.token_urlsafe(16)
+        
+        # Build payload
+        payload = {
+            'tenant_id': str(tenant_id),
+            'user_id': str(user_id),
+            'provider': provider,
+            'nonce': nonce,
+            'timestamp': datetime.utcnow().isoformat(),
+        }
+        
+        # Serialize
+        payload_json = json.dumps(payload, sort_keys=True)
+        payload_b64 = base64.urlsafe_b64encode(payload_json.encode()).decode()
+        
+        # Sign with HMAC
+        signature = hmac.new(
+            self.secret_key,
+            payload_b64.encode(),
+            hashlib.sha256
+        ).hexdigest()
+        
+        # Combine: payload.signature
+        state = f"{payload_b64}.{signature}"
+        
+        return state
+    
+    def verify_state(self, state: str, max_age_seconds: int = 600) -> dict:
+        """
+        Verify and parse OAuth state parameter.
+        
+        Args:
+            state: State string from OAuth callback
+            max_age_seconds: Maximum age in seconds (default 10 minutes)
+        
+        Returns:
+            Parsed payload dict
+        
+        Raises:
+            OAuthStateInvalid: If signature invalid or expired
+        """
+        
+        try:
+            # Split payload and signature
+            payload_b64, signature = state.split('.')
+            
+            # Verify signature
+            expected_signature = hmac.new(
+                self.secret_key,
+                payload_b64.encode(),
+                hashlib.sha256
+            ).hexdigest()
+            
+            if not hmac.compare_digest(signature, expected_signature):
+                raise OAuthStateInvalid("Invalid signature")
+            
+            # Decode payload
+            payload_json = base64.urlsafe_b64decode(payload_b64).decode()
+            payload = json.loads(payload_json)
+            
+            # Verify timestamp (prevent replay attacks)
+            timestamp = datetime.fromisoformat(payload['timestamp'])
+            age = (datetime.utcnow() - timestamp).total_seconds()
+            
+            if age > max_age_seconds:
+                raise OAuthStateExpired(f"State expired ({age}s > {max_age_seconds}s)")
+            
+            # Parse UUIDs
+            payload['tenant_id'] = UUID(payload['tenant_id'])
+            payload['user_id'] = UUID(payload['user_id'])
+            
+            return payload
+            
+        except (ValueError, KeyError, json.JSONDecodeError) as e:
+            raise OAuthStateInvalid(f"Malformed state: {e}")
+
+
+class OAuthStateInvalid(Exception):
+    pass
+
+class OAuthStateExpired(Exception):
+    pass
+
+
+# ================================================================
+# USAGE IN OAUTH FLOW
+# ================================================================
+
+@router.get("/tenants/{tenant_id}/integrations/gmail/auth-url")
+async def get_gmail_auth_url(
+    tenant_id: UUID,
+    current_user: User = Depends(get_current_user),
+    membership: Membership = Depends(get_current_membership)
+):
+    """
+    Get OAuth authorization URL for Gmail.
+    
+    State parameter includes tenant_id, user_id, and is cryptographically signed.
+    """
+    
+    # Generate signed state
+    state_manager = OAuthStateManager(settings.OAUTH_STATE_SECRET)
+    state = state_manager.generate_state(
+        tenant_id=tenant_id,
+        user_id=current_user.id,
+        provider='gmail'
+    )
+    
+    # Get auth URL from connector
+    connector = GmailConnector(db, redis)
+    auth_url = connector.get_auth_url(
+        state=state,
+        redirect_uri=settings.GMAIL_REDIRECT_URI
+    )
+    
+    return {"auth_url": auth_url}
+
+
+@router.get("/integrations/gmail/callback")
+async def gmail_oauth_callback(
+    code: str,
+    state: str,
+    db: AsyncSession = Depends(get_db)
+):
+    """
+    OAuth callback from Google.
+    
+    Verifies state, exchanges code for tokens, creates integration.
+    """
+    
+    # 1. Verify and parse state
+    state_manager = OAuthStateManager(settings.OAUTH_STATE_SECRET)
+    
+    try:
+        state_data = state_manager.verify_state(state, max_age_seconds=600)
+    except OAuthStateInvalid:
+        raise HTTPException(status_code=400, detail="Invalid OAuth state")
+    except OAuthStateExpired:
+        raise HTTPException(status_code=400, detail="OAuth state expired, please try again")
+    
+    tenant_id = state_data['tenant_id']
+    user_id = state_data['user_id']
+    provider = state_data['provider']
+    
+    # 2. Verify provider matches
+    if provider != 'gmail':
+        raise HTTPException(status_code=400, detail="Provider mismatch")
+    
+    # 3. Verify user still has access to tenant
+    membership = await db.execute(
+        select(Membership).where(
+            Membership.user_id == user_id,
+            Membership.tenant_id == tenant_id,
+            Membership.is_active == True
+        )
+    )
+    membership = membership.scalar_one_or_none()
+    
+    if not membership:
+        raise HTTPException(
+            status_code=403,
+            detail="User no longer has access to this tenant"
+        )
+    
+    # 4. Exchange code for tokens
+    connector = GmailConnector(db, redis)
+    integration = await connector.exchange_code_for_tokens(
+        code=code,
+        redirect_uri=settings.GMAIL_REDIRECT_URI,
+        tenant_id=tenant_id,
+        user_id=user_id
+    )
+    
+    # 5. Log audit event
+    await log_audit_event(
+        db=db,
+        tenant_id=tenant_id,
+        user_id=user_id,
+        action="INTEGRATION_CONNECTED",
+        resource_type="integration",
+        resource_id=integration.id,
+        details={
+            "provider": "gmail",
+            "account": integration.provider_account_email
+        }
+    )
+    
+    # 6. Redirect to frontend with success
+    return RedirectResponse(
+        url=f"{settings.FRONTEND_URL}/tenants/{tenant_id}/integrations?success=gmail"
+    )
+```
+
+**Environment Variable:**
+```bash
+# .env
+OAUTH_STATE_SECRET=<generate-with: openssl rand -hex 32>
+```
+
+---
+
+### 8.3 RLS Fail-Closed (Security Critical)
+
+**Problema:** Si middleware falla al set `app.current_tenant_id`, queries podrían exponer datos de otros tenants.
+
+**Solución:** RLS policies que NIEGAN acceso si no hay tenant context.
+
+```sql
+-- ================================================================
+-- FAIL-CLOSED RLS POLICIES
+-- ================================================================
+
+-- Drop permissive policies (if any)
+DROP POLICY IF EXISTS messages_tenant_isolation ON messages;
+
+-- Create RESTRICTIVE policies (fail-closed)
+CREATE POLICY messages_fail_closed ON messages
+    AS RESTRICTIVE  -- ← RESTRICTIVE means must pass this check
+    FOR ALL
+    USING (
+        -- CRITICAL: Only allow if tenant_id is set AND matches
+        tenant_id = current_setting('app.current_tenant_id', TRUE)::uuid
+        AND current_setting('app.current_tenant_id', TRUE) IS NOT NULL
+        AND current_setting('app.current_tenant_id', TRUE) != ''
+    );
+
+-- Apply to all tenant-scoped tables
+CREATE POLICY conversations_fail_closed ON conversations
+    AS RESTRICTIVE
+    FOR ALL
+    USING (
+        tenant_id = current_setting('app.current_tenant_id', TRUE)::uuid
+        AND current_setting('app.current_tenant_id', TRUE) IS NOT NULL
+    );
+
+CREATE POLICY classifications_fail_closed ON classifications
+    AS RESTRICTIVE
+    FOR ALL
+    USING (
+        tenant_id = current_setting('app.current_tenant_id', TRUE)::uuid
+        AND current_setting('app.current_tenant_id', TRUE) IS NOT NULL
+    );
+
+CREATE POLICY integrations_fail_closed ON integrations
+    AS RESTRICTIVE
+    FOR ALL
+    USING (
+        tenant_id = current_setting('app.current_tenant_id', TRUE)::uuid
+        AND current_setting('app.current_tenant_id', TRUE) IS NOT NULL
+    );
+
+-- ... apply to all other tenant tables
+
+
+-- ================================================================
+-- SUPERADMIN BYPASS (separate policy)
+-- ================================================================
+
+-- Superadmins can bypass IF explicitly set in session
+CREATE POLICY messages_superadmin_bypass ON messages
+    FOR ALL
+    USING (
+        current_setting('app.superadmin_mode', TRUE)::boolean = TRUE
+    );
+
+-- Repeat for other tables...
+```
+
+**Middleware Enforcement:**
+
+```python
+# app/middleware/tenant.py
+
+@app.middleware("http")
+async def tenant_rls_enforcer(request: Request, call_next):
+    """
+    CRITICAL SECURITY: Ensure RLS context is ALWAYS set.
+    
+    If tenant context is not set, queries will return empty results
+    due to fail-closed RLS policies.
+    """
+    
+    db = request.state.db
+    path = request.url.path
+    
+    # For tenant-scoped routes
+    if '/tenants/' in path and request.state.user:
+        tenant_id = getattr(request.state, 'tenant_id', None)
+        
+        if tenant_id:
+            # Set RLS context
+            await db.execute(
+                text("SET LOCAL app.current_tenant_id = :tenant_id"),
+                {"tenant_id": str(tenant_id)}
+            )
+        else:
+            # FAIL CLOSED: No tenant context = no data access
+            logger.error(
+                f"Tenant context not set for {path}. This is a bug in middleware!"
+            )
+            # Don't set tenant_id, let RLS block all queries
+    
+    # For superadmin routes with impersonation
+    elif path.startswith('/api/v1/admin') and request.state.user:
+        if request.state.user.is_superadmin:
+            impersonation = getattr(request.state, 'impersonation', None)
+            
+            if impersonation and impersonation.get('active'):
+                # Set impersonated tenant
+                await db.execute(
+                    text("SET LOCAL app.current_tenant_id = :tenant_id"),
+                    {"tenant_id": impersonation['tenant_id']}
+                )
+            else:
+                # Superadmin without impersonation - enable bypass
+                await db.execute(
+                    text("SET LOCAL app.superadmin_mode = TRUE")
+                )
+    
+    response = await call_next(request)
+    return response
+
+
+# ================================================================
+# TESTING RLS FAIL-CLOSED
+# ================================================================
+
+async def test_rls_blocks_without_tenant_context(db):
+    """
+    Verify RLS blocks queries when tenant_id is not set.
+    """
+    
+    # Create test data
+    tenant1 = await create_tenant(db, "Tenant 1")
+    msg = await create_message(db, tenant_id=tenant1.id, body="Secret message")
+    
+    # Try to query WITHOUT setting tenant context
+    # Should return empty, NOT the message
+    result = await db.execute(select(Message))
+    messages = result.scalars().all()
+    
+    assert len(messages) == 0, "RLS FAIL: Messages leaked without tenant context!"
+    
+    # Now set tenant context
+    await db.execute(
+        text("SET LOCAL app.current_tenant_id = :tenant_id"),
+        {"tenant_id": str(tenant1.id)}
+    )
+    
+    # Should now return the message
+    result = await db.execute(select(Message))
+    messages = result.scalars().all()
+    
+    assert len(messages) == 1
+    assert messages[0].body == "Secret message"
+
+
+async def test_rls_blocks_wrong_tenant(db):
+    """
+    Verify RLS blocks queries when wrong tenant_id is set.
+    """
+    
+    tenant1 = await create_tenant(db, "Tenant 1")
+    tenant2 = await create_tenant(db, "Tenant 2")
+    
+    msg1 = await create_message(db, tenant_id=tenant1.id, body="Tenant 1 msg")
+    msg2 = await create_message(db, tenant_id=tenant2.id, body="Tenant 2 msg")
+    
+    # Set context to tenant1
+    await db.execute(
+        text("SET LOCAL app.current_tenant_id = :tenant_id"),
+        {"tenant_id": str(tenant1.id)}
+    )
+    
+    # Should only see tenant1's message
+    result = await db.execute(select(Message))
+    messages = result.scalars().all()
+    
+    assert len(messages) == 1
+    assert messages[0].body == "Tenant 1 msg"
+```
+
+---
+
+### 8.4 Performance Messages - Índices y Retención
+
+**Índices Compuestos para Queries Comunes:**
+
+```sql
+-- ================================================================
+-- PERFORMANCE INDEXES
+-- ================================================================
+
+-- Tenant inbox queries (most common)
+-- Query: Get recent messages for tenant
+CREATE INDEX idx_messages_tenant_inbox ON messages(tenant_id, sent_at DESC)
+    WHERE is_archived = false;
+
+-- Unread messages
+CREATE INDEX idx_messages_tenant_unread ON messages(tenant_id, is_read)
+    WHERE is_read = false AND is_archived = false;
+
+-- Messages by source
+CREATE INDEX idx_messages_tenant_source ON messages(tenant_id, source, sent_at DESC);
+
+-- Conversation messages
+CREATE INDEX idx_messages_conversation_time ON messages(conversation_id, sent_at DESC);
+
+-- Classification queries
+CREATE INDEX idx_classifications_tenant_category 
+ON classifications(tenant_id, category, created_at DESC);
+
+CREATE INDEX idx_classifications_tenant_priority
+ON classifications(tenant_id, priority, needs_reply)
+WHERE needs_reply = true;
+
+-- Combined: Messages with classification (JOIN optimization)
+CREATE INDEX idx_messages_with_classification 
+ON messages(tenant_id, id, sent_at)
+INCLUDE (conversation_id, source, sender_name, subject, body_text, is_read);
+
+-- Integrations lookup
+CREATE INDEX idx_integrations_tenant_active
+ON integrations(tenant_id, provider, is_active)
+WHERE is_active = true;
+
+-- Audit logs (for admin)
+CREATE INDEX idx_audit_logs_tenant_action
+ON audit_logs(tenant_id, action, created_at DESC);
+
+-- Sync runs (for monitoring)
+CREATE INDEX idx_sync_runs_integration_status
+ON sync_runs(integration_id, status, created_at DESC);
+
+
+-- ================================================================
+-- STATISTICS FOR QUERY PLANNER
+-- ================================================================
+
+-- Update statistics for better query plans
+ANALYZE messages;
+ANALYZE classifications;
+ANALYZE conversations;
+ANALYZE integrations;
+```
+
+**Plan de Retención y Archiving:**
+
+```python
+# app/utils/retention.py
+
+class DataRetentionPolicy:
+    """
+    Data retention and archiving policies.
+    
+    Goals:
+    - Keep DB performant (hot data only)
+    - Comply with data retention laws
+    - Allow historical access when needed
+    """
+    
+    # Retention periods (days)
+    RETENTION_ACTIVE = 365       # 1 year in primary DB
+    RETENTION_ARCHIVE = 2555     # 7 years in cold storage (compliance)
+    RETENTION_AUDIT = 2555       # 7 years (legal requirement)
+    
+    # Archiving thresholds
+    ARCHIVE_AFTER_DAYS = 180     # Archive messages older than 6 months
+    ARCHIVE_BATCH_SIZE = 10000   # Process in batches
+    
+    @staticmethod
+    async def archive_old_messages(db: AsyncSession, s3_client):
+        """
+        Archive messages older than ARCHIVE_AFTER_DAYS to S3.
+        
+        Process:
+        1. Select messages older than threshold
+        2. Export to JSON
+        3. Upload to S3 (partitioned by tenant_id/year/month)
+        4. Mark as archived in DB or soft delete
+        5. Keep lightweight record for reference
+        """
+        
+        cutoff_date = datetime.utcnow() - timedelta(days=DataRetentionPolicy.ARCHIVE_AFTER_DAYS)
+        
+        # Get old messages in batches
+        result = await db.execute(
+            select(Message)
+            .where(
+                Message.sent_at < cutoff_date,
+                Message.is_archived == False
+            )
+            .limit(DataRetentionPolicy.ARCHIVE_BATCH_SIZE)
+        )
+        
+        messages = result.scalars().all()
+        
+        if not messages:
+            logger.info("No messages to archive")
+            return 0
+        
+        # Group by tenant for organized storage
+        by_tenant = {}
+        for msg in messages:
+            if msg.tenant_id not in by_tenant:
+                by_tenant[msg.tenant_id] = []
+            by_tenant[msg.tenant_id].append(msg)
+        
+        archived_count = 0
+        
+        for tenant_id, tenant_messages in by_tenant.items():
+            # Export to JSON
+            export_data = [
+                {
+                    "id": str(msg.id),
+                    "external_id": msg.external_id,
+                    "source": msg.source,
+                    "sender_name": msg.sender_name,
+                    "sender_email": msg.sender_email,
+                    "subject": msg.subject,
+                    "body_text": msg.body_text,
+                    "body_html": msg.body_html,
+                    "sent_at": msg.sent_at.isoformat(),
+                    "attachments": msg.attachments,
+                    "platform_metadata": msg.platform_metadata,
+                }
+                for msg in tenant_messages
+            ]
+            
+            # Partition by year/month for organized storage
+            year_month = tenant_messages[0].sent_at.strftime("%Y/%m")
+            s3_key = f"archives/tenants/{tenant_id}/messages/{year_month}/batch_{datetime.utcnow().timestamp()}.json.gz"
+            
+            # Compress and upload
+            import gzip
+            compressed = gzip.compress(json.dumps(export_data).encode())
+            
+            await s3_client.put_object(
+                Bucket=settings.ARCHIVE_BUCKET,
+                Key=s3_key,
+                Body=compressed,
+                ContentType='application/json',
+                ContentEncoding='gzip',
+                Metadata={
+                    'tenant_id': str(tenant_id),
+                    'message_count': str(len(tenant_messages)),
+                    'date_range': f"{tenant_messages[0].sent_at.date()} to {tenant_messages[-1].sent_at.date()}"
+                }
+            )
+            
+            # Update messages as archived
+            await db.execute(
+                update(Message)
+                .where(Message.id.in_([msg.id for msg in tenant_messages]))
+                .values(
+                    is_archived=True,
+                    archived_at=datetime.utcnow(),
+                    archive_location=s3_key
+                )
+            )
+            
+            archived_count += len(tenant_messages)
+            
+            logger.info(f"Archived {len(tenant_messages)} messages for tenant {tenant_id} to {s3_key}")
+        
+        await db.commit()
+        
+        return archived_count
+    
+    @staticmethod
+    async def purge_expired_data(db: AsyncSession):
+        """
+        Permanently delete data past retention period.
+        
+        CRITICAL: This is irreversible. Only run after archiving.
+        """
+        
+        cutoff_date = datetime.utcnow() - timedelta(days=DataRetentionPolicy.RETENTION_ACTIVE)
+        
+        # Delete old messages (only if archived)
+        result = await db.execute(
+            delete(Message)
+            .where(
+                Message.sent_at < cutoff_date,
+                Message.is_archived == True,
+                Message.archived_at.isnot(None)
+            )
+        )
+        
+        deleted_count = result.rowcount
+        
+        logger.info(f"Purged {deleted_count} archived messages past retention period")
+        
+        await db.commit()
+        
+        return deleted_count
+
+
+# ================================================================
+# CELERY SCHEDULED TASKS
+# ================================================================
+
+@celery_app.task
+def daily_archive_old_messages():
+    """Run nightly to archive old messages."""
+    async with get_db_session() as db:
+        s3_client = get_s3_client()
+        count = await DataRetentionPolicy.archive_old_messages(db, s3_client)
+        logger.info(f"Daily archive: {count} messages archived")
+
+
+@celery_app.task
+def weekly_purge_expired_data():
+    """Run weekly to purge very old archived data."""
+    async with get_db_session() as db:
+        count = await DataRetentionPolicy.purge_expired_data(db)
+        logger.info(f"Weekly purge: {count} messages deleted")
+
+
+# Celery Beat schedule
+CELERYBEAT_SCHEDULE = {
+    'archive-old-messages': {
+        'task': 'app.utils.retention.daily_archive_old_messages',
+        'schedule': crontab(hour=2, minute=0),  # 2 AM daily
+    },
+    'purge-expired-data': {
+        'task': 'app.utils.retention.weekly_purge_expired_data',
+        'schedule': crontab(day_of_week=0, hour=3, minute=0),  # Sunday 3 AM
+    },
+}
+```
+
+**Table Schema Addition:**
+
+```sql
+ALTER TABLE messages
+ADD COLUMN archived_at TIMESTAMP,
+ADD COLUMN archive_location TEXT;  -- S3 key for retrieval
+
+CREATE INDEX idx_messages_archived ON messages(tenant_id, archived_at)
+WHERE archived_at IS NOT NULL;
+```
+
+---
+
+### 8.5 IA Guardrails - Phase 1 vs Phase 2
+
+**Phase 1 (MVP): Classification Only - NO content generation**
+
+```python
+# app/ai/classification_service.py
+
+class AIClassificationService:
+    """
+    Phase 1: CLASSIFICATION ONLY
+    
+    Capabilities:
+    - Categorize: fan vs business
+    - Prioritize: high/medium/low
+    - Summarize: 1-2 line summary
+    - Detect: needs_reply boolean
+    
+    NOT ALLOWED in Phase 1:
+    - Generate reply content
+    - Auto-send messages
+    - Modify user data
+    """
+    
+    SYSTEM_PROMPT_CLASSIFICATION = """
+You are a classification assistant for NEXA, a platform for influencers.
+
+YOUR ONLY JOB: Analyze incoming messages and provide classification metadata.
+
+YOU MUST NOT:
+- Generate reply content or suggestions
+- Auto-respond to messages
+- Make decisions on behalf of the user
+
+YOU MUST:
+- Categorize as 'fan' or 'business'
+- Assign priority: 'high', 'medium', 'low'
+- Determine if needs_reply: true/false
+- Provide brief summary (1-2 lines max)
+- Explain your reasoning briefly
+
+Output ONLY valid JSON:
+{
+  "category": "fan|business",
+  "priority": "high|medium|low",
+  "needs_reply": true|false,
+  "summary": "Brief summary here",
+  "rationale": "Why you classified this way"
+}
+"""
+    
+    async def classify_message(
+        self,
+        message: UnifiedMessage,
+        tenant_id: UUID
+    ) -> Classification:
+        """
+        Classify message using AI.
+        
+        Phase 1: Read-only analysis, no generation.
+        """
+        
+        # Build classification prompt
+        prompt = f"""
+Message to classify:
+From: {message.sender_name} ({message.sender_email or message.sender_username})
+Subject: {message.subject or 'N/A'}
+Content: {message.body_text[:1000]}  # Limit to 1000 chars
+
+Classify this message.
+"""
+        
+        # Call OpenAI with strict output format
+        response = await self.openai_client.chat.completions.create(
+            model="gpt-4o",  # or gpt-5.2
+            messages=[
+                {"role": "system", "content": self.SYSTEM_PROMPT_CLASSIFICATION},
+                {"role": "user", "content": prompt}
+            ],
+            temperature=0.3,  # Low temperature for consistent classification
+            max_tokens=200,   # Limit output (no long generation)
+            response_format={"type": "json_object"}  # Force JSON output
+        )
+        
+        # Parse result
+        result = json.loads(response.choices[0].message.content)
+        
+        # Validate output
+        if not self._validate_classification(result):
+            raise AIClassificationError("Invalid classification output")
+        
+        # Create classification record
+        classification = Classification(
+            message_id=message.id,
+            tenant_id=tenant_id,
+            category=result['category'],
+            priority=result['priority'],
+            needs_reply=result['needs_reply'],
+            summary=result['summary'],
+            rationale=result['rationale'],
+            confidence_score=self._calculate_confidence(result),
+            ai_model_version="gpt-4o-2025-01",
+        )
+        
+        return classification
+    
+    def _validate_classification(self, result: dict) -> bool:
+        """Validate AI output matches schema."""
+        required_fields = ['category', 'priority', 'needs_reply', 'summary', 'rationale']
+        
+        if not all(field in result for field in required_fields):
+            return False
+        
+        if result['category'] not in ['fan', 'business', 'unknown']:
+            return False
+        
+        if result['priority'] not in ['high', 'medium', 'low']:
+            return False
+        
+        if not isinstance(result['needs_reply'], bool):
+            return False
+        
+        return True
+```
+
+**Phase 2 (Future): Draft Generation with Approval**
+
+```python
+# app/ai/draft_service.py
+
+class AIDraftService:
+    """
+    Phase 2: DRAFT GENERATION WITH APPROVAL
+    
+    New capabilities:
+    - Generate reply drafts
+    - Suggest responses
+    - Learn from user's writing style
+    
+    CRITICAL GUARDRAILS:
+    - NEVER auto-send (always require approval)
+    - Apply content policy filters
+    - Log all generations for audit
+    - Allow user to edit before sending
+    """
+    
+    SYSTEM_PROMPT_DRAFTS = """
+You are a writing assistant for {user_name}, helping draft replies to messages.
+
+CRITICAL RULES:
+1. Maintain {user_name}'s voice and tone (learned from past messages)
+2. Be professional but authentic
+3. NEVER make commitments or promises
+4. NEVER share personal information
+5. NEVER be offensive or inappropriate
+
+If message requires:
+- Legal/contractual decisions → Suggest "Please consult with your team"
+- Personal information → Suggest "I'll get back to you on this"
+- Pricing/negotiation → Suggest general response, user will finalize
+
+Your draft will be REVIEWED by {user_name} before sending.
+"""
+    
+    async def generate_reply_draft(
+        self,
+        message: Message,
+        tenant_id: UUID,
+        user_context: dict  # User's writing style, preferences
+    ) -> Draft:
+        """
+        Generate reply draft (Phase 2).
+        
+        MUST be approved by user before sending.
+        """
+        
+        # Fetch conversation history for context
+        conversation = await self._get_conversation_context(message.conversation_id)
+        
+        # Fetch user's writing style samples
+        style_samples = await self._get_user_writing_samples(tenant_id)
+        
+        # Build prompt with context
+        prompt = self._build_draft_prompt(message, conversation, style_samples)
+        
+        # Generate draft
+        response = await self.openai_client.chat.completions.create(
+            model="gpt-4o",
+            messages=[
+                {
+                    "role": "system",
+                    "content": self.SYSTEM_PROMPT_DRAFTS.format(
+                        user_name=user_context['name']
+                    )
+                },
+                {"role": "user", "content": prompt}
+            ],
+            temperature=0.7,  # More creative for drafts
+            max_tokens=500,
+        )
+        
+        draft_content = response.choices[0].message.content
+        
+        # Apply content policy filter
+        if not await self._passes_content_policy(draft_content):
+            raise ContentPolicyViolation("Generated content violates policy")
+        
+        # Create draft record (NOT sent)
+        draft = Draft(
+            message_id=message.id,
+            tenant_id=tenant_id,
+            content=draft_content,
+            status='pending_review',  # Requires approval
+            generated_by='ai',
+            ai_model_version="gpt-4o-2025-01",
+            requires_approval=True,  # ALWAYS true in Phase 2
+        )
+        
+        await self.db.add(draft)
+        await self.db.commit()
+        
+        # Log for audit
+        await log_audit_event(
+            db=self.db,
+            tenant_id=tenant_id,
+            action="DRAFT_GENERATED",
+            resource_type="draft",
+            resource_id=draft.id,
+            details={
+                "message_id": str(message.id),
+                "model": "gpt-4o",
+                "auto_send": False,
+            }
+        )
+        
+        return draft
+    
+    async def _passes_content_policy(self, content: str) -> bool:
+        """
+        Check content against policy.
+        
+        Filters:
+        - No offensive language
+        - No personal info leakage
+        - No false commitments
+        - No spam patterns
+        """
+        
+        # Use OpenAI moderation API
+        moderation = await self.openai_client.moderations.create(input=content)
+        
+        if moderation.results[0].flagged:
+            logger.warning(f"Content flagged by moderation: {content[:100]}")
+            return False
+        
+        # Custom policy checks
+        forbidden_patterns = [
+            r'\b\d{3}-\d{2}-\d{4}\b',  # SSN
+            r'\b\d{16}\b',  # Credit card
+            # ... more patterns
+        ]
+        
+        for pattern in forbidden_patterns:
+            if re.search(pattern, content):
+                return False
+        
+        return True
+
+
+# ================================================================
+# APPROVAL WORKFLOW
+# ================================================================
+
+@router.post("/tenants/{tenant_id}/messages/{message_id}/draft")
+async def generate_draft(
+    tenant_id: UUID,
+    message_id: UUID,
+    tenant: Tenant = Depends(get_current_tenant),
+    membership: Membership = Depends(get_current_membership),
+    db: AsyncSession = Depends(get_db)
+):
+    """
+    Generate AI draft for reply (Phase 2).
+    
+    Returns draft for user review/approval.
+    """
+    
+    # Verify message exists and belongs to tenant
+    message = await get_message(db, message_id, tenant_id)
+    
+    # Generate draft
+    draft_service = AIDraftService(db, openai_client)
+    draft = await draft_service.generate_reply_draft(
+        message=message,
+        tenant_id=tenant_id,
+        user_context={"name": membership.user.full_name}
+    )
+    
+    return {
+        "draft_id": draft.id,
+        "content": draft.content,
+        "status": "pending_review",
+        "requires_approval": True,
+        "warning": "Review and edit before sending"
+    }
+
+
+@router.post("/tenants/{tenant_id}/drafts/{draft_id}/approve")
+async def approve_and_send_draft(
+    tenant_id: UUID,
+    draft_id: UUID,
+    edits: Optional[str] = None,  # User can edit before sending
+    tenant: Tenant = Depends(get_current_tenant),
+    membership: Membership = Depends(get_current_membership),
+    db: AsyncSession = Depends(get_db),
+    _: None = Depends(require_permission("send_messages"))
+):
+    """
+    Approve draft and send message (Phase 2).
+    
+    User MUST explicitly approve. Can edit before sending.
+    """
+    
+    draft = await get_draft(db, draft_id, tenant_id)
+    
+    if draft.status != 'pending_review':
+        raise HTTPException(status_code=400, detail="Draft already processed")
+    
+    # Use edited content if provided
+    final_content = edits if edits else draft.content
+    
+    # Send message via appropriate connector
+    integration = await get_integration(db, draft.message.integration_id)
+    connector = get_connector(integration.provider)
+    
+    result = await connector.send_message(
+        integration_id=integration.id,
+        access_token=decrypt_token(integration.access_token_encrypted),
+        to=draft.message.sender_platform_id,
+        content=final_content,
+        reply_to_message_id=draft.message.external_id
+    )
+    
+    # Update draft status
+    draft.status = 'approved_sent'
+    draft.sent_at = datetime.utcnow()
+    draft.approved_by_user_id = membership.user_id
+    draft.final_content = final_content
+    
+    await db.commit()
+    
+    # Audit
+    await log_audit_event(
+        db=db,
+        tenant_id=tenant_id,
+        user_id=membership.user_id,
+        action="DRAFT_APPROVED_SENT",
+        resource_type="draft",
+        resource_id=draft.id,
+        details={
+            "edited": edits is not None,
+            "message_sent": result
+        }
+    )
+    
+    return {"status": "sent", "message_id": result['message_id']}
+```
+
+**Draft Table Schema:**
+
+```sql
+CREATE TABLE drafts (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+    message_id UUID NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+    
+    -- Draft content
+    content TEXT NOT NULL,
+    final_content TEXT,  -- After user edits
+    
+    -- Generation
+    generated_by VARCHAR(50) NOT NULL,  -- 'ai', 'template', 'manual'
+    ai_model_version VARCHAR(50),
+    
+    -- Status
+    status VARCHAR(50) NOT NULL DEFAULT 'pending_review',
+        -- 'pending_review', 'approved_sent', 'rejected', 'expired'
+    
+    requires_approval BOOLEAN DEFAULT true,  -- ALWAYS true for AI-generated
+    
+    -- Approval workflow
+    approved_by_user_id UUID REFERENCES users(id),
+    approved_at TIMESTAMP,
+    rejected_at TIMESTAMP,
+    rejection_reason TEXT,
+    
+    sent_at TIMESTAMP,
+    
+    created_at TIMESTAMP DEFAULT NOW(),
+    updated_at TIMESTAMP DEFAULT NOW()
+);
+
+CREATE INDEX idx_drafts_tenant_status ON drafts(tenant_id, status, created_at DESC);
+CREATE INDEX idx_drafts_pending ON drafts(tenant_id, status)
+WHERE status = 'pending_review';
+```
+
+---
+
+## 9. MVP BACKLOG - Must-Have Features
+
+### Priority 1 - Core Infrastructure (Week 1)
+- [ ] Database setup with Alembic migrations
+- [ ] Tenants + Users + Memberships tables
+- [ ] Auth system (JWT, register, login)
+- [ ] RLS policies (fail-closed)
+- [ ] Middleware (tenant context, auth)
+- [ ] OAuth state signing
+- [ ] Audit logging system
+
+### Priority 2 - Gmail Integration (Week 1-2)
+- [ ] Gmail OAuth flow with signed state
+- [ ] GmailConnector implementation
+- [ ] Message normalization
+- [ ] Polling sync (Celery task)
+- [ ] Deduplication logic
+- [ ] Webhook endpoint (prepared for future)
+
+### Priority 3 - AI Classification (Week 2)
+- [ ] OpenAI integration (Emergent LLM Key)
+- [ ] Classification service (Phase 1 only)
+- [ ] Guardrails and validation
+- [ ] Redis caching layer
+- [ ] Classification API endpoints
+
+### Priority 4 - Frontend MVP (Week 2-3)
+- [ ] Landing page
+- [ ] Auth pages (login/register)
+- [ ] Dashboard layout
+- [ ] Integrations page with Gmail connect
+- [ ] Inbox UI (All/Fans/Business/Needs Reply tabs)
+- [ ] Message cards with classification badges
+- [ ] Reclassification modal
+
+### Priority 5 - Meta Preparedness (Week 3)
+- [ ] Instagram/Facebook/WhatsApp connectors (disabled)
+- [ ] Webhook endpoint with signature verification
+- [ ] Payload → tenant_id mapper
+- [ ] Mock data for UI preview
+- [ ] "Coming Soon" badges in UI
+
+### Priority 6 - Admin & Monitoring (Week 3)
+- [ ] Superadmin role implementation
+- [ ] Admin panel dashboard
+- [ ] User management
+- [ ] Impersonate with audit
+- [ ] Metrics and health checks
+
+### Priority 7 - Performance & Security (Week 3)
+- [ ] Performance indexes
+- [ ] Retention policy documented
+- [ ] RLS tests (fail-closed)
+- [ ] OAuth security tests
+- [ ] Load testing basic scenarios
+
+### Priority 8 - Testing & Documentation (Ongoing)
+- [ ] Unit tests (auth, RLS, classification)
+- [ ] Integration tests (OAuth flow, webhooks)
+- [ ] API documentation (OpenAPI)
+- [ ] README with setup instructions
+- [ ] Architecture doc updates
+
+---
+
 **FIN DEL DOCUMENTO DE ARQUITECTURA**
