@@ -101,6 +101,16 @@ async def global_exception_handler(request: Request, exc: Exception):
 
 
 # Import and include routers
-# TODO: Add routers as they're created
-# from app.auth.router import router as auth_router
-# app.include_router(auth_router, prefix=f"/api/{settings.API_VERSION}/auth", tags=["Auth"])
+from app.auth.router import router as auth_router
+from app.middleware import auth_middleware, tenant_context_middleware
+
+# Add middlewares (order matters: first added = last executed)
+app.middleware("http")(tenant_context_middleware)
+app.middleware("http")(auth_middleware)
+
+# Include routers
+app.include_router(
+    auth_router,
+    prefix=f"/api/{settings.API_VERSION}/auth",
+    tags=["Authentication"]
+)
