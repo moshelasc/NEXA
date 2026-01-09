@@ -12,16 +12,16 @@ class Settings(BaseSettings):
     API_VERSION: str = "v1"
     PROJECT_NAME: str = "NEXA"
     
-    # Security
-    JWT_SECRET_KEY: str
+    # Security (with defaults for dev)
+    JWT_SECRET_KEY: str = "dev-secret-key-change-in-production"
     JWT_ALGORITHM: str = "HS256"
     JWT_ACCESS_TOKEN_EXPIRE_MINUTES: int = 30
     JWT_REFRESH_TOKEN_EXPIRE_DAYS: int = 7
-    ENCRYPTION_KEY: str
-    OAUTH_STATE_SECRET: str
+    ENCRYPTION_KEY: str = "dev-encryption-key-change-in-production"
+    OAUTH_STATE_SECRET: str = "dev-oauth-secret-change-in-production"
     
     # Database
-    DATABASE_URL: str
+    DATABASE_URL: str = "postgresql://nexa_user:nexa_password@localhost:5432/nexa_db"
     
     # Redis
     REDIS_URL: str = "redis://localhost:6379/0"
