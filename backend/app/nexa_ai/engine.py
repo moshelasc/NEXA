@@ -159,13 +159,16 @@ class NexaAIEngine:
         Check NEXA health.
         
         Returns:
-            Status dict
+            Status dict with provider and route info
         """
         is_healthy = await self._provider.health_check()
+        
+        route_type = getattr(self._provider, 'route_type', 'direct')
         
         return {
             "status": "healthy" if is_healthy else "unhealthy",
             "provider": self._provider.provider_name,
+            "route": route_type,  # "gateway" or "direct"
             "message": "NEXA AI Engine operational" if is_healthy else "Provider unavailable"
         }
     
