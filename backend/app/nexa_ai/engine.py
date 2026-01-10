@@ -48,33 +48,42 @@ class NexaAIEngine:
         provider_name = (
             provider or
             self.tenant_settings.get('llm', {}).get('provider') or
-            'openai'  # Default
+            settings.DEFAULT_AI_PROVIDER
         )
         
-        # Get API key
+        # Get API key for provider
         api_key = self._get_api_key(provider_name)
         
+        # Get model config
+        model = self.tenant_settings.get('llm', {}).get('model', settings.OPENAI_MODEL)
+        
         # Initialize provider
-        if provider_name == 'openai':
-            model = self.tenant_settings.get('llm', {}).get('model', settings.OPENAI_MODEL)
-            return OpenAIProvider(
+        if provider_name == 'emergent':
+            # Emergent Gateway (uses universal key)
+            return EmergentGatewayProvider(
                 api_key=api_key,
                 model=model,
                 temperature=settings.OPENAI_TEMPERATURE
             )
+        elif provider_name == 'openai':
+            # Direct OpenAI (if OPENAI_API_KEY is set)
+            if not settings.OPENAI_API_KEY:
+                logger.warning("OPENAI_API_KEY not set, falling back to Emergent Gateway")
+                return EmergentGatewayProvider(api_key=settings.EMERGENT_LLM_KEY)
+            # TODO: Implement direct OpenAI provider
+            logger.warning("Direct OpenAI not yet implemented, using Emergent Gateway")
+            return EmergentGatewayProvider(api_key=settings.EMERGENT_LLM_KEY)
         elif provider_name == 'claude':
+            # Direct Claude (if ANTHROPIC_API_KEY is set)
+            if not settings.ANTHROPIC_API_KEY:
+                logger.warning("ANTHROPIC_API_KEY not set, falling back to Emergent Gateway")
+                return EmergentGatewayProvider(api_key=settings.EMERGENT_LLM_KEY)
             # TODO: Implement Claude provider
-            logger.warning("Claude provider not yet implemented, falling back to OpenAI")
-            return OpenAIProvider(api_key=settings.EMERGENT_LLM_KEY)
-        elif provider_name == 'emergent':
-            # Emergent uses OpenAI-compatible API
-            return OpenAIProvider(
-                api_key=settings.EMERGENT_LLM_KEY,
-                model='gpt-4o'
-            )
+            logger.warning("Claude provider not yet implemented, using Emergent Gateway")
+            return EmergentGatewayProvider(api_key=settings.EMERGENT_LLM_KEY)
         else:
-            logger.warning(f"Unknown provider {provider_name}, using OpenAI")
-            return OpenAIProvider(api_key=settings.EMERGENT_LLM_KEY)
+            logger.warning(f"Unknown provider {provider_name}, using Emergent Gateway")
+            return EmergentGatewayProvider(api_key=settings.EMERGENT_LLM_KEY)
     
     def _get_api_key(self, provider: str) -> str:
         """Get API key for provider."""
