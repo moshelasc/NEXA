@@ -5,7 +5,7 @@ from typing import Optional, Dict, Any
 from uuid import UUID
 
 from app.nexa_ai.providers.base import BaseAIProvider, ClassificationResult
-from app.nexa_ai.providers.openai_provider import OpenAIProvider
+from app.nexa_ai.providers.emergent_gateway_provider import EmergentGatewayProvider
 from app.config import settings
 
 logger = logging.getLogger(__name__)
