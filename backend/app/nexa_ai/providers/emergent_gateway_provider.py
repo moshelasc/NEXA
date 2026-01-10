@@ -1,4 +1,13 @@
-"""OpenAI provider implementation."""
+"""Emergent Gateway provider implementation.
+
+This provider uses the Emergent Universal LLM Key which routes
+through Emergent's gateway to OpenAI, Claude, and other providers.
+
+Benefits:
+- Single key for multiple providers
+- Simplified billing
+- No need to manage multiple API keys
+"""
 
 import json
 from typing import Optional, Dict, Any
