@@ -41,8 +41,17 @@ class Settings(BaseSettings):
     META_WEBHOOK_VERIFY_TOKEN: str = ""
     META_WEBHOOK_SECRET: str = ""
     
-    # OpenAI
+    # OpenAI (Direct - optional)
+    OPENAI_API_KEY: str = ""
+    
+    # Anthropic Claude (Direct - optional)
+    ANTHROPIC_API_KEY: str = ""
+    
+    # Emergent (Universal Gateway - recommended)
     EMERGENT_LLM_KEY: str = ""
+    
+    # Default AI Configuration
+    DEFAULT_AI_PROVIDER: str = "emergent"  # emergent | openai | claude
     OPENAI_MODEL: str = "gpt-4o"
     OPENAI_TEMPERATURE: float = 0.3
     
