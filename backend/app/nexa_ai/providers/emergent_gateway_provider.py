@@ -70,8 +70,13 @@ Respond ONLY in valid JSON format.
 """
 
 
-class OpenAIProvider(BaseAIProvider):
-    """OpenAI provider implementation."""
+class EmergentGatewayProvider(BaseAIProvider):
+    """
+    Emergent Gateway provider.
+    
+    Uses Emergent Universal LLM Key to access OpenAI models
+    via Emergent's gateway.
+    """
     
     def __init__(self, api_key: str, model: str = "gpt-4o", **kwargs):
         super().__init__(api_key, **kwargs)
@@ -81,7 +86,12 @@ class OpenAIProvider(BaseAIProvider):
     
     @property
     def provider_name(self) -> str:
-        return "openai"
+        return "emergent"
+    
+    @property
+    def route_type(self) -> str:
+        """Return route type for debugging."""
+        return "gateway"
     
     async def classify_message(
         self,
